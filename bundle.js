@@ -135,6 +135,140 @@ function aggregate(rows, nowMs) {
   return out;
 }
 
+// Bot x Link matrix helpers + crawl-budget waste analysis.
+// Pure functions over grouped rows {bot, path, status, n, last_ts} so the
+// Worker only runs one GROUP BY bot,path,status query per period.
+
+const PERIODS = { "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
+
+function parsePeriod(v) {
+  return Object.prototype.hasOwnProperty.call(PERIODS, v) ? v : "30d";
+}
+
+const GOOGLE_RE = /^(Google|Storebot-Google|AdsBot-Google)/;
+const isGoogleBot = (bot) => GOOGLE_RE.test(bot || "");
+
+// Same useful URL crawled again and again: first X hits in the period are
+// normal re-checks, only the excess counts as waste. X scales with period.
+function repeatAllowance(days) {
+  if (days <= 1) return 3;
+  if (days <= 7) return 7;
+  if (days <= 30) return 15;
+  return 30;
+}
+
+// One primary category per hit (priority order), so percentages sum to 100.
+// Returns {key, waste} — repeat-excess and robots-excess are split later
+// because only part of those hits is waste.
+function classifyHit(path, status) {
+  const p = String(path || "/");
+  const [pathname, query = ""] = p.split("?");
+  if (status === 404) return { key: "error404", waste: true };
+  if (status >= 500) return { key: "error5xx", waste: true };
+  if (status >= 400) return { key: "error4xx", waste: true };
+  if (status >= 300) return { key: "redirect", waste: true };
+  if (/^\/(members|ghost)\/api\//.test(pathname) || pathname.startsWith("/wp-json/"))
+    return { key: "api", waste: true };
+  if (pathname === "/robots.txt") return { key: "robots", waste: false }; // excess split later
+  if (/(^|\/)sitemap[^/]*\.xml$/.test(pathname)) return { key: "sitemap", waste: false };
+  if (/^\/(tag|author)\//.test(pathname) || /\/page\/\d+\/?$/.test(pathname) ||
+      /(^|\/)(rss|feed)(\/|$|\.)/.test(pathname) || pathname.startsWith("/search") ||
+      /(^|&)(s|q|search|page)=/.test(query))
+    return { key: "listing", waste: true };
+  if (query) return { key: "params", waste: true };
+  return { key: "useful", waste: false };
+}
+
+const CATEGORY_LABELS = {
+  useful: "আসল page/post/hub (200)",
+  sitemap: "Sitemap",
+  robots: "robots.txt (দিনে ১ বার স্বাভাবিক)",
+  robotsRepeat: "robots.txt বারবার (দিনে ১ বারের বেশি)",
+  repeat: "একই URL বারবার (সীমার বেশি)",
+  error404: "404 — page নেই",
+  error4xx: "অন্য 4xx error",
+  error5xx: "5xx — server error",
+  redirect: "Redirect (3xx)",
+  api: "API path (/members/api/ ইত্যাদি)",
+  listing: "Tag/author/pagination/feed/search",
+  params: "Query-param URL (?…)",
+};
+
+function emptyBucket() {
+  return { total: 0, useful: 0, waste: 0, wastePct: 0, usefulPct: 0,
+           verdict: "তথ্য কম", verdictKey: "low", categories: {} };
+}
+
+function verdictFor(total, wastePct) {
+  if (total < 20) return ["তথ্য কম", "low"]; // too few hits to judge
+  if (wastePct < 15) return ["ভালো", "good"];
+  if (wastePct <= 35) return ["নজর দাও", "watch"];
+  return ["নষ্ট হচ্ছে", "bad"];
+}
+
+// rows: grouped {bot, path, status, n, last_ts}
+// Returns {google, all, topWaste:[{path, category, n, bots, last_ts}]}
+function analyzeWaste(rows, days) {
+  const buckets = { google: emptyBucket(), all: emptyBucket() };
+  const wasteByPath = new Map(); // path|category -> {path, category, n, bots:Set, last_ts}
+  const addCat = (b, key, n) => { if (n > 0) b.categories[key] = (b.categories[key] || 0) + n; };
+  const addWaste = (row, category, n) => {
+    if (n <= 0) return;
+    const k = row.path + "|" + category;
+    const w = wasteByPath.get(k) || { path: row.path, category, n: 0, bots: new Set(), last_ts: 0 };
+    w.n += n; w.bots.add(row.bot); w.last_ts = Math.max(w.last_ts, row.last_ts || 0);
+    wasteByPath.set(k, w);
+  };
+
+  for (const row of rows) {
+    const n = row.n || 0;
+    if (!n) continue;
+    const { key, waste } = classifyHit(row.path, row.status);
+    let usefulN = 0, wasteN = 0, wasteKey = key;
+    if (key === "robots") {
+      // ~1 fetch per bot per day is normal (cached); the rest is waste.
+      // Grouped row is per bot+path+status, so allowance = days.
+      usefulN = Math.min(n, Math.max(1, days));
+      wasteN = n - usefulN; wasteKey = "robotsRepeat";
+    } else if (key === "useful") {
+      usefulN = Math.min(n, repeatAllowance(days));
+      wasteN = n - usefulN; wasteKey = "repeat";
+    } else if (waste) {
+      wasteN = n;
+    } else {
+      usefulN = n; // sitemap
+    }
+    for (const b of isGoogleBot(row.bot) ? [buckets.all, buckets.google] : [buckets.all]) {
+      b.total += n;
+      b.useful += usefulN;
+      b.waste += wasteN;
+      addCat(b, key === "useful" || key === "robots" ? key : key, usefulN);
+      if (wasteN) addCat(b, wasteKey, wasteN);
+      if (!usefulN && !wasteN) addCat(b, key, n);
+    }
+    if (wasteN) addWaste(row, wasteKey, wasteN);
+  }
+
+  for (const b of Object.values(buckets)) {
+    b.wastePct = b.total ? Math.round((b.waste / b.total) * 1000) / 10 : 0;
+    b.usefulPct = b.total ? Math.round((b.useful / b.total) * 1000) / 10 : 0;
+    [b.verdict, b.verdictKey] = verdictFor(b.total, b.wastePct);
+    // categories as sorted array with pct, for the dashboard
+    b.categories = Object.entries(b.categories)
+      .map(([key, n]) => ({ key, label: CATEGORY_LABELS[key] || key, n,
+                             pct: b.total ? Math.round((n / b.total) * 1000) / 10 : 0,
+                             waste: !["useful", "sitemap", "robots"].includes(key) }))
+      .sort((a, c) => c.n - a.n);
+  }
+
+  const topWaste = [...wasteByPath.values()]
+    .sort((a, b) => b.n - a.n).slice(0, 15)
+    .map(w => ({ path: w.path, category: w.category,
+                 label: CATEGORY_LABELS[w.category] || w.category,
+                 n: w.n, bots: [...w.bots].slice(0, 4), last_ts: w.last_ts }));
+  return { google: buckets.google, all: buckets.all, topWaste };
+}
+
 const DASHBOARD_HTML = `<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Crawler Monitor — shoematch.io</title>
@@ -211,6 +345,26 @@ tbody tr:hover{background:var(--card2)}
 #msg{margin:12px 2px;font-size:14px}
 .mut{color:var(--mut)} .bad{color:var(--bad);font-weight:700} .ok{color:var(--ok);font-weight:700}
 footer{color:var(--mut);font-size:12.5px;line-height:1.7;margin:18px 2px}
+
+.segbtns{display:inline-flex;gap:4px;background:var(--card2);border:1px solid var(--bd);border-radius:12px;padding:4px}
+.segbtns button{border:0;background:transparent;padding:6px 12px;border-radius:9px;color:var(--mut);font-weight:650}
+.segbtns button.on{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;box-shadow:var(--glow)}
+.wastegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.wbox{background:var(--card2);border:1px solid var(--bd);border-radius:15px;padding:16px}
+.wbox h4{margin:0 0 8px;font-size:14.5px}
+.bigpct{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums}
+.wbar{display:flex;height:14px;border-radius:99px;overflow:hidden;border:1px solid var(--bd);margin:10px 0;background:var(--card2)}
+.wbar .u{background:linear-gradient(90deg,var(--acc),var(--acc2))}
+.wbar .w{background:linear-gradient(90deg,#e8a34c,var(--bad))}
+.verdict{display:inline-block;padding:4px 13px;border-radius:999px;font-weight:800;font-size:13.5px}
+.verdict.good{background:rgba(94,224,160,.18);color:var(--ok)}
+.verdict.watch{background:rgba(255,207,107,.2);color:var(--warn)}
+.verdict.bad{background:rgba(255,122,122,.18);color:var(--bad)}
+.verdict.low{background:var(--card2);color:var(--mut)}
+.catbar{display:flex;align-items:center;gap:9px;min-width:150px}
+a.pathlink{color:var(--acc2);text-decoration:none;word-break:break-all}
+a.pathlink:hover{text-decoration:underline}
+.note{color:var(--mut);font-size:12.5px;line-height:1.7;margin-top:10px}
 @media(max-width:640px){h1{font-size:17px}.sub{display:none}.grid{grid-template-columns:repeat(2,1fr)}.num{font-size:25px}.card{padding:14px;border-radius:15px}.chart{gap:3px}.dlbl{transform:rotate(-38deg);font-size:9.5px}table{min-width:520px}.tools{width:100%}.tools>*{flex:1;justify-content:center;text-align:center}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 </style></head><body>
@@ -227,6 +381,19 @@ footer{color:var(--mut);font-size:12.5px;line-height:1.7;margin:18px 2px}
 <div class="card"><h3>📈 প্রতিদিনের crawl (শেষ ১৪ দিন)</h3><div id="chart"><div class="skel" style="min-height:150px"></div></div>
 <div class="legend"><span><i class="dot" style="background:linear-gradient(135deg,var(--acc2),var(--acc))"></i>Google family</span><span><i class="dot" style="background:#e8a34c"></i>অন্য bot</span></div></div>
 <div class="card"><h3>🤖 Bot অনুযায়ী (৩০ দিন)</h3><div class="scroll"><table id="bybot"></table></div></div>
+
+<div class="card"><h3>🔗 Bot × Link — কোন bot কোন link কতবার crawl করলো</h3>
+<div class="controls"><span class="segbtns" id="periodBtns">
+<button data-p="24h">২৪ ঘণ্টা</button><button data-p="7d">৭ দিন</button><button data-p="30d" class="on">৩০ দিন</button><button data-p="90d">৯০ দিন</button></span>
+<select id="bxBot"><option value="">সব bot</option></select>
+<input id="bxSearch" type="search" placeholder="🔍 Link খুঁজো (যেমন: red-dress)…"></div>
+<div id="bxMeta" class="mut" style="font-size:13px;margin-bottom:10px"></div>
+<div class="scroll"><table id="boturl"></table></div></div>
+<div class="card"><h3>💸 Crawl Budget — নষ্ট হচ্ছে কিনা</h3>
+<div id="waste"><div class="skel" style="min-height:150px"></div></div>
+<p class="note">কীভাবে বুঝবে: bot-এর প্রতিটা hit হয় <b>কাজের</b> (আসল page/post/hub 200, sitemap, দিনে ১ বার robots.txt) নয়তো <b>নষ্ট</b> (404/5xx, redirect, API path, tag/author/pagination/feed, query-param URL, একই URL সীমার বেশি বার)। নষ্ট <b>১৫%-এর নিচে = ভালো</b>, <b>১৫–৩৫% = নজর দাও</b>, <b>৩৫%-এর বেশি = নষ্ট হচ্ছে</b>। Googlebot-এর হিসাবটাই আসল crawl budget; সব bot মিলিয়ে হিসাবটা server-এর উপর চাপ বোঝায়। ২০ hit-এর কম হলে রায় দেওয়া হয় না — তথ্য কম।</p>
+<h3 style="margin-top:18px">🗑️ সবচেয়ে বেশি নষ্ট হওয়া link</h3>
+<div class="scroll"><table id="topwaste"></table></div></div>
 <div class="card"><h3>🔥 সবচেয়ে বেশি crawl হওয়া URL (৩০ দিন)</h3><div class="scroll"><table id="top"></table></div></div>
 <div class="card"><h3>❌ Error URL (404/5xx, ৩০ দিন)</h3><div class="scroll"><table id="err"></table></div></div>
 <div class="card"><h3>🕐 সাম্প্রতিক crawl</h3>
@@ -240,7 +407,7 @@ if(localStorage.cmTheme==='day')document.body.classList.add('day');
 function themeBtn(){$('theme').textContent=document.body.classList.contains('day')?'🌙 Night':'☀️ Day'}
 themeBtn();
 $('theme').onclick=function(){document.body.classList.toggle('day');localStorage.cmTheme=document.body.classList.contains('day')?'day':'night';themeBtn()};
-var token=localStorage.cmToken||'', recentData=[], timer=null;
+var token=localStorage.cmToken||'', recentData=[], timer=null, period='30d', bxTimer=null;
 var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})};
 var fmt=function(ts){return new Date(ts).toLocaleString('en-GB',{timeZone:'Asia/Dhaka',day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})};
 var COLORS=[[/google|storebot|adsbot/i,'linear-gradient(135deg,#4285f4,#34a853)'],[/bing|adidx/i,'linear-gradient(135deg,#008373,#00b7c3)'],[/gpt|chatgpt|oai/i,'linear-gradient(135deg,#10a37f,#0b6e54)'],[/claude|anthropic/i,'linear-gradient(135deg,#d97757,#b3543a)'],[/perplexity/i,'linear-gradient(135deg,#20808d,#13343b)'],[/apple/i,'linear-gradient(135deg,#555,#111)'],[/duck/i,'linear-gradient(135deg,#de5833,#b23a1d)'],[/meta|facebook/i,'linear-gradient(135deg,#1877f2,#0d4fa8)'],[/ahrefs/i,'linear-gradient(135deg,#ff7a1a,#d35400)'],[/semrush/i,'linear-gradient(135deg,#ff642d,#c73e00)'],[/yandex/i,'linear-gradient(135deg,#fc3f1d,#b81f00)'],[/baidu/i,'linear-gradient(135deg,#315efb,#1d3fae)'],[/bytespider/i,'linear-gradient(135deg,#6c5ce7,#4834a8)'],[/ccbot/i,'linear-gradient(135deg,#8e6cc8,#5e3f96)']];
@@ -269,11 +436,59 @@ function renderChart(daily){
    (!d.total?'<div class="seg" style="height:3px;background:var(--bd);border-radius:7px"></div>':'')+
    '</div><div class="dlbl">'+lbl+'</div></div>'}).join('')+'</div>';
 }
+
+function statusPills(u){
+ var out='';
+ if(u.s2xx)out+='<span class="pill ok">2xx ×'+u.s2xx+'</span> ';
+ if(u.s3xx)out+='<span class="pill warn">3xx ×'+u.s3xx+'</span> ';
+ if(u.s4xx)out+='<span class="pill bad">4xx ×'+u.s4xx+'</span> ';
+ if(u.s5xx)out+='<span class="pill bad">5xx ×'+u.s5xx+'</span>';
+ return out||'<span class="unv">—</span>'}
+function renderBotUrl(d){
+ var rows=(d.botUrl&&d.botUrl.rows)||[],meta=d.botUrl||{};
+ $('bxMeta').textContent='মোট '+((meta.totalPairs||0).toLocaleString('en-IN'))+' জোড়া (bot × link), '+((meta.totalHits||0).toLocaleString('en-IN'))+' hit — দেখাচ্ছে সেরা '+rows.length+'টা, বেশি crawl আগে।';
+ var max=rows.length?rows[0].n:1;
+ $('boturl').innerHTML='<thead><tr><th>Bot</th><th>Link</th><th>কতবার</th><th>Status</th><th>Verified</th><th>শেষ crawl</th></tr></thead><tbody>'+
+  (rows.length?rows.map(function(u,i){
+    return '<tr style="animation-delay:'+Math.min(i*18,360)+'ms"><td>'+chip(u.bot)+'</td>'+
+    '<td class="path"><a class="pathlink" target="_blank" rel="noopener" href="https://shoematch.io'+esc(encodeURI(u.path))+'">'+esc(u.path)+'</a></td>'+
+    '<td><div class="share"><div class="bar"><i data-w="'+Math.round(u.n/max*100)+'"></i></div><b>'+u.n+'</b></div></td>'+
+    '<td style="white-space:nowrap">'+statusPills(u)+'</td>'+
+    '<td>'+(u.verified?'<span class="badge">✅ '+u.verified+'</span>':'<span class="unv">0</span>')+'</td>'+
+    '<td style="white-space:nowrap">'+fmt(u.last_ts)+'</td></tr>'}).join('')
+  :emptyRow(6,'🔗','এই সময়ে/খোঁজে কোনো bot × link নেই — period বড় করে বা search মুছে দেখো।'))+'</tbody>';
+ requestAnimationFrame(function(){Array.prototype.forEach.call(document.querySelectorAll('#boturl .bar i'),function(el){el.style.width=el.getAttribute('data-w')+'%'})});
+}
+function wasteBox(title,b){
+ if(!b||!b.total)return '<div class="wbox"><h4>'+title+'</h4><div class="empty"><span class="big">📭</span>এই সময়ে hit নেই।</div></div>';
+ var cats=b.categories.map(function(c){
+   return '<tr><td>'+(c.waste?'🗑️ ':'✅ ')+esc(c.label)+'</td><td><b>'+c.n+'</b></td>'+
+   '<td><div class="catbar"><div class="bar"><i data-w="'+Math.min(100,Math.round(c.pct))+'" style="'+(c.waste?'background:linear-gradient(90deg,#e8a34c,var(--bad))':'')+'"></i></div><span class="mut">'+c.pct+'%</span></div></td></tr>'}).join('');
+ return '<div class="wbox"><h4>'+title+'</h4>'+
+  '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><span class="bigpct">'+b.wastePct+'%</span>'+
+  '<span class="verdict '+b.verdictKey+'">'+esc(b.verdict)+'</span></div>'+
+  '<div class="mut" style="font-size:13px">নষ্ট '+b.waste+' / মোট '+b.total+' hit · কাজের '+b.usefulPct+'%</div>'+
+  '<div class="wbar"><div class="u" style="width:'+b.usefulPct+'%"></div><div class="w" style="width:'+b.wastePct+'%"></div></div>'+
+  '<div class="scroll"><table style="min-width:0">'+cats+'</table></div></div>'}
+function renderWaste(d){
+ var w=d.waste||{};
+ $('waste').innerHTML='<div class="wastegrid">'+wasteBox('🟢 Googlebot family (আসল crawl budget)',w.google)+wasteBox('🤖 সব bot মিলিয়ে',w.all)+'</div>';
+ requestAnimationFrame(function(){Array.prototype.forEach.call(document.querySelectorAll('#waste .bar i'),function(el){el.style.width=el.getAttribute('data-w')+'%'})});
+ var tw=w.topWaste||[];
+ $('topwaste').innerHTML='<thead><tr><th>Link</th><th>কেন নষ্ট</th><th>নষ্ট hit</th><th>কোন bot</th><th>শেষ</th></tr></thead><tbody>'+
+  (tw.length?tw.map(function(u){
+    return '<tr><td class="path"><a class="pathlink" target="_blank" rel="noopener" href="https://shoematch.io'+esc(encodeURI(u.path))+'">'+esc(u.path)+'</a></td>'+
+    '<td>'+esc(u.label)+'</td><td><b>'+u.n+'</b></td><td>'+u.bots.map(chip).join(' ')+'</td>'+
+    '<td style="white-space:nowrap">'+fmt(u.last_ts)+'</td></tr>'}).join('')
+  :emptyRow(5,'✅','নষ্ট hit নেই — crawl budget কাজের page-এই যাচ্ছে।'))+'</tbody>';
+}
 async function load(){
  try{
   if(!token){token=prompt('Dashboard token দাও (setup-এর সময় যেটা বসিয়েছিলে):')||'';localStorage.cmToken=token}
-  var bot=$('filter').value;
-  var r=await fetch('/_crawler/api/stats'+(bot?'?bot='+encodeURIComponent(bot):''),{headers:{'x-token':token}});
+  var bot=$('bxBot').value||$('filter').value;
+  var qs='?period='+period+(bot?'&bot='+encodeURIComponent(bot):'');
+  var bq=$('bxSearch').value.trim(); if(bq)qs+='&q='+encodeURIComponent(bq);
+  var r=await fetch('/_crawler/api/stats'+qs,{headers:{'x-token':token}});
   if(r.status===401){localStorage.removeItem('cmToken');token='';$('msg').innerHTML='<span class="bad">❌ Token ভুল — Refresh চেপে আবার দাও।</span>';return}
   var d=await r.json();
   $('msg').textContent='';
@@ -289,6 +504,9 @@ async function load(){
   requestAnimationFrame(function(){Array.prototype.forEach.call(document.querySelectorAll('.bar i'),function(el){el.style.width=el.getAttribute('data-w')+'%'})});
   var sel=$('filter'),cur=sel.value;
   sel.innerHTML='<option value="">সব bot</option>'+d.byBot.map(function(b){return '<option'+(b.bot===cur?' selected':'')+'>'+esc(b.bot)+'</option>'}).join('');
+  var bx=$('bxBot'),bxCur=bx.value||cur;
+  bx.innerHTML='<option value="">সব bot</option>'+d.byBot.map(function(b){return '<option'+(b.bot===bxCur?' selected':'')+'>'+esc(b.bot)+'</option>'}).join('');
+  renderBotUrl(d);renderWaste(d);
   $('top').innerHTML='<thead><tr><th>#</th><th>URL</th><th>বার</th></tr></thead><tbody>'+
    (d.topUrls.length?d.topUrls.map(function(u,i){return '<tr><td class="mut">'+(i+1)+'</td><td class="path">'+esc(u.path)+'</td><td><b>'+u.n+'</b></td></tr>'}).join('')
    :emptyRow(3,'🔥','এখনো কোনো URL crawl হয়নি।'))+'</tbody>';
@@ -300,14 +518,19 @@ async function load(){
  }catch(e){$('msg').innerHTML='<span class="bad">⚠️ Load হলো না — net/Worker সমস্যা হতে পারে, Refresh চেপে আবার দেখো।</span>'}
 }
 $('reload').onclick=load;
-$('filter').onchange=load;
+$('filter').onchange=function(){$('bxBot').value=$('filter').value;load()};
+$('bxBot').onchange=function(){$('filter').value=$('bxBot').value;load()};
+$('bxSearch').oninput=function(){clearTimeout(bxTimer);bxTimer=setTimeout(load,450)};
+Array.prototype.forEach.call(document.querySelectorAll('#periodBtns button'),function(btn){
+ btn.onclick=function(){period=btn.getAttribute('data-p');
+  Array.prototype.forEach.call(document.querySelectorAll('#periodBtns button'),function(x){x.classList.toggle('on',x===btn)});
+  load()}});
 $('search').oninput=renderRecent;
 $('auto').checked=localStorage.cmAuto==='1';
 function setAuto(){clearInterval(timer);if($('auto').checked)timer=setInterval(load,60000);localStorage.cmAuto=$('auto').checked?'1':'0'}
 $('auto').onchange=setAuto;setAuto();
 load();
 </script></body></html>`;
-
 
 let rangeCache = { at: 0, byGroup: {} };
 
@@ -376,13 +599,24 @@ async function stats(req, env) {
     return Response.json({ error: "unauthorized" }, { status: 401 });
   const url = new URL(req.url);
   const botFilter = url.searchParams.get("bot") || "";
+  const period = parsePeriod(url.searchParams.get("period"));
+  const periodDays = PERIODS[period];
+  const since = Date.now() - periodDays * 864e5;
+  const searchQ = (url.searchParams.get("q") || "").trim().slice(0, 200);
+  const limit = Math.min(300, Math.max(10, parseInt(url.searchParams.get("limit"), 10) || 100));
   const now = Date.now(), d30 = now - 30 * 864e5, d7 = now - 7 * 864e5;
   // Dhaka = UTC+6, no DST
   const dhakaToday = Math.floor((now + 6 * 3600e3) / 864e5) * 864e5 - 6 * 3600e3;
   const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then(r => r.results);
   const one = (sql, ...a) => env.DB.prepare(sql).bind(...a).first();
   const d14Start = dhakaToday - 13 * 864e5;
-  const [today, c7, c30, byBot, topUrls, errors, recent, ranges, dailyRows] = await Promise.all([
+  // Bot x Link matrix filters (period + optional bot + optional path search)
+  const bxWhere = ["ts>=?"], bxArgs = [since];
+  if (botFilter) { bxWhere.push("bot=?"); bxArgs.push(botFilter); }
+  if (searchQ) { bxWhere.push("path LIKE ? ESCAPE '\\'"); bxArgs.push("%" + searchQ.replace(/[%_\\]/g, "\\$&") + "%"); }
+  const bxCond = bxWhere.join(" AND ");
+  const [today, c7, c30, byBot, topUrls, errors, recent, ranges, dailyRows,
+         botUrlRows, botUrlTotal, wasteRows] = await Promise.all([
     one("SELECT COUNT(*) n FROM visits WHERE ts>=?", dhakaToday),
     one("SELECT COUNT(*) n FROM visits WHERE ts>=?", d7),
     one("SELECT COUNT(*) n, SUM(verified) v, SUM(status>=400) e FROM visits WHERE ts>=?", d30),
@@ -398,6 +632,16 @@ async function stats(req, env) {
               COUNT(*) AS total,
               SUM(bot LIKE 'Google%' OR bot IN ('Storebot-Google','AdsBot-Google')) AS google
        FROM visits WHERE ts>=? GROUP BY day ORDER BY day`, d14Start),
+    q(`SELECT bot, path, COUNT(*) n, SUM(verified) verified, MAX(ts) last_ts,
+              SUM(status BETWEEN 200 AND 299) s2xx, SUM(status BETWEEN 300 AND 399) s3xx,
+              SUM(status BETWEEN 400 AND 499) s4xx, SUM(status>=500) s5xx
+       FROM visits WHERE ${bxCond} GROUP BY bot, path ORDER BY n DESC, last_ts DESC LIMIT ?`,
+      ...bxArgs, limit),
+    one(`SELECT COUNT(*) pairs, COALESCE(SUM(n),0) hits FROM
+           (SELECT COUNT(*) n FROM visits WHERE ${bxCond} GROUP BY bot, path)`, ...bxArgs),
+    // grouped rows for waste analysis (Google + all bots, ignores bot/search filter)
+    q(`SELECT bot, path, status, COUNT(*) n, MAX(ts) last_ts
+       FROM visits WHERE ts>=? GROUP BY bot, path, status`, since),
   ]);
   const byDay = new Map(dailyRows.map(r => [r.day, r]));
   const daily = Array.from({ length: 14 }, (_, i) => {
@@ -410,6 +654,10 @@ async function stats(req, env) {
   return Response.json({
     counts: { today: today.n, d7: c7.n, d30: c30.n, verified30: c30.v || 0, errors30: c30.e || 0 },
     byBot, topUrls, errors, recent, rangesUpdated: ranges?.u || null, daily,
+    period, periodDays,
+    botUrl: { rows: botUrlRows, totalPairs: botUrlTotal?.pairs || 0,
+              totalHits: botUrlTotal?.hits || 0, limit },
+    waste: { period, periodDays, ...analyzeWaste(wasteRows, periodDays) },
   }, { headers: { "cache-control": "no-store" } });
 }
 
