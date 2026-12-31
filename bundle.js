@@ -157,18 +157,21 @@ function repeatAllowance(days) {
   return 30;
 }
 
-// One primary category per hit (priority order), so percentages sum to 100.
-// Returns {key, waste} — repeat-excess and robots-excess are split later
-// because only part of those hits is waste.
+// One primary category per crawl hit (priority order), so crawl percentages
+// sum to 100. Returns {key, waste, rendering?} — repeat-excess and
+// robots-excess are split later because only part of those hits is waste.
+// API hits are Ghost Portal rendering subresources (the login-check script
+// every rendered page calls), NOT pages a bot chose to crawl: they are
+// rendering cost, excluded from both waste numerator and denominator.
 function classifyHit(path, status) {
   const p = String(path || "/");
   const [pathname, query = ""] = p.split("?");
+  if (/^\/(members|ghost)\/api\//.test(pathname) || pathname.startsWith("/wp-json/"))
+    return { key: "api", waste: false, rendering: true };
   if (status === 404) return { key: "error404", waste: true };
   if (status >= 500) return { key: "error5xx", waste: true };
   if (status >= 400) return { key: "error4xx", waste: true };
   if (status >= 300) return { key: "redirect", waste: true };
-  if (/^\/(members|ghost)\/api\//.test(pathname) || pathname.startsWith("/wp-json/"))
-    return { key: "api", waste: true };
   if (pathname === "/robots.txt") return { key: "robots", waste: false }; // excess split later
   if (/(^|\/)sitemap[^/]*\.xml$/.test(pathname)) return { key: "sitemap", waste: false };
   if (/^\/(tag|author)\//.test(pathname) || /\/page\/\d+\/?$/.test(pathname) ||
@@ -189,13 +192,16 @@ const CATEGORY_LABELS = {
   error4xx: "অন্য 4xx error",
   error5xx: "5xx — server error",
   redirect: "Redirect (3xx)",
-  api: "API path (/members/api/ ইত্যাদি)",
+  api: "Rendering খরচ (API)",
   listing: "Tag/author/pagination/feed/search",
   params: "Query-param URL (?…)",
 };
 
 function emptyBucket() {
-  return { total: 0, useful: 0, waste: 0, wastePct: 0, usefulPct: 0,
+  // total = crawl hits only (useful + waste); rendering API hits are kept
+  // apart in `rendering`, allHits = total + rendering for transparency.
+  return { total: 0, useful: 0, waste: 0, rendering: 0, allHits: 0,
+           wastePct: 0, usefulPct: 0,
            verdict: "তথ্য কম", verdictKey: "low", categories: {} };
 }
 
@@ -223,8 +229,11 @@ function analyzeWaste(rows, days) {
   for (const row of rows) {
     const n = row.n || 0;
     if (!n) continue;
-    const { key, waste } = classifyHit(row.path, row.status);
-    let usefulN = 0, wasteN = 0, wasteKey = key;
+    const { key, waste, rendering } = classifyHit(row.path, row.status);
+    let usefulN = 0, wasteN = 0, renderingN = 0, wasteKey = key;
+    if (rendering) {
+      renderingN = n; // excluded from crawl total entirely
+    } else
     if (key === "robots") {
       // ~1 fetch per bot per day is normal (cached); the rest is waste.
       // Grouped row is per bot+path+status, so allowance = days.
@@ -239,12 +248,14 @@ function analyzeWaste(rows, days) {
       usefulN = n; // sitemap
     }
     for (const b of isGoogleBot(row.bot) ? [buckets.all, buckets.google] : [buckets.all]) {
-      b.total += n;
+      b.total += usefulN + wasteN;
+      b.allHits += n;
+      b.rendering += renderingN;
       b.useful += usefulN;
       b.waste += wasteN;
-      addCat(b, key === "useful" || key === "robots" ? key : key, usefulN);
+      if (!renderingN) addCat(b, key, usefulN);
       if (wasteN) addCat(b, wasteKey, wasteN);
-      if (!usefulN && !wasteN) addCat(b, key, n);
+      if (!usefulN && !wasteN && !renderingN) addCat(b, key, n);
     }
     if (wasteN) addWaste(row, wasteKey, wasteN);
   }
@@ -391,7 +402,7 @@ a.pathlink:hover{text-decoration:underline}
 <div class="scroll"><table id="boturl"></table></div></div>
 <div class="card"><h3>💸 Crawl Budget — নষ্ট হচ্ছে কিনা</h3>
 <div id="waste"><div class="skel" style="min-height:150px"></div></div>
-<p class="note">কীভাবে বুঝবে: bot-এর প্রতিটা hit হয় <b>কাজের</b> (আসল page/post/hub 200, sitemap, দিনে ১ বার robots.txt) নয়তো <b>নষ্ট</b> (404/5xx, redirect, API path, tag/author/pagination/feed, query-param URL, একই URL সীমার বেশি বার)। নষ্ট <b>১৫%-এর নিচে = ভালো</b>, <b>১৫–৩৫% = নজর দাও</b>, <b>৩৫%-এর বেশি = নষ্ট হচ্ছে</b>। Googlebot-এর হিসাবটাই আসল crawl budget; সব bot মিলিয়ে হিসাবটা server-এর উপর চাপ বোঝায়। ২০ hit-এর কম হলে রায় দেওয়া হয় না — তথ্য কম।</p>
+<p class="note">কীভাবে বুঝবে: bot-এর প্রতিটা hit হয় <b>কাজের</b> (আসল page/post/hub 200, sitemap, দিনে ১ বার robots.txt) নয়তো <b>নষ্ট</b> (404/5xx, redirect, tag/author/pagination/feed, query-param URL, একই URL সীমার বেশি বার)। <b>Rendering খরচ (API)</b> — Ghost-এর login-check script-এর hit (/members/api/ ইত্যাদি), page render-এর সময় আসে, bot page বেছে crawl করেনি বলে এটা crawl budget নষ্ট নয়; তাই নষ্টের হিসাবের বাইরে আলাদা দেখানো হয়। নষ্ট <b>১৫%-এর নিচে = ভালো</b>, <b>১৫–৩৫% = নজর দাও</b>, <b>৩৫%-এর বেশি = নষ্ট হচ্ছে</b>। Googlebot-এর হিসাবটাই আসল crawl budget; সব bot মিলিয়ে হিসাবটা server-এর উপর চাপ বোঝায়। ২০ hit-এর কম হলে রায় দেওয়া হয় না — তথ্য কম।</p>
 <h3 style="margin-top:18px">🗑️ সবচেয়ে বেশি নষ্ট হওয়া link</h3>
 <div class="scroll"><table id="topwaste"></table></div></div>
 <div class="card"><h3>🔥 সবচেয়ে বেশি crawl হওয়া URL (৩০ দিন)</h3><div class="scroll"><table id="top"></table></div></div>
@@ -460,14 +471,15 @@ function renderBotUrl(d){
  requestAnimationFrame(function(){Array.prototype.forEach.call(document.querySelectorAll('#boturl .bar i'),function(el){el.style.width=el.getAttribute('data-w')+'%'})});
 }
 function wasteBox(title,b){
- if(!b||!b.total)return '<div class="wbox"><h4>'+title+'</h4><div class="empty"><span class="big">📭</span>এই সময়ে hit নেই।</div></div>';
+ if(!b||!(b.total||b.rendering))return '<div class="wbox"><h4>'+title+'</h4><div class="empty"><span class="big">📭</span>এই সময়ে hit নেই।</div></div>';
  var cats=b.categories.map(function(c){
    return '<tr><td>'+(c.waste?'🗑️ ':'✅ ')+esc(c.label)+'</td><td><b>'+c.n+'</b></td>'+
-   '<td><div class="catbar"><div class="bar"><i data-w="'+Math.min(100,Math.round(c.pct))+'" style="'+(c.waste?'background:linear-gradient(90deg,#e8a34c,var(--bad))':'')+'"></i></div><span class="mut">'+c.pct+'%</span></div></td></tr>'}).join('');
+   '<td><div class="catbar"><div class="bar"><i data-w="'+Math.min(100,Math.round(c.pct))+'" style="'+(c.waste?'background:linear-gradient(90deg,#e8a34c,var(--bad))':'')+'"></i></div><span class="mut">'+c.pct+'%</span></div></td></tr>'}).join('')+
+   (b.rendering?'<tr><td>⚙️ Rendering খরচ (API)</td><td><b>'+b.rendering+'</b></td><td><span class="mut">crawl হিসাবের বাইরে</span></td></tr>':'');
  return '<div class="wbox"><h4>'+title+'</h4>'+
   '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><span class="bigpct">'+b.wastePct+'%</span>'+
   '<span class="verdict '+b.verdictKey+'">'+esc(b.verdict)+'</span></div>'+
-  '<div class="mut" style="font-size:13px">নষ্ট '+b.waste+' / মোট '+b.total+' hit · কাজের '+b.usefulPct+'%</div>'+
+  '<div class="mut" style="font-size:13px">নষ্ট '+b.waste+' / crawl hit '+b.total+' · কাজের '+b.usefulPct+'%'+(b.rendering?' · ⚙️ Rendering খরচ (API) '+b.rendering+' hit (হিসাবের বাইরে)':'')+'</div>'+
   '<div class="wbar"><div class="u" style="width:'+b.usefulPct+'%"></div><div class="w" style="width:'+b.wastePct+'%"></div></div>'+
   '<div class="scroll"><table style="min-width:0">'+cats+'</table></div></div>'}
 function renderWaste(d){
